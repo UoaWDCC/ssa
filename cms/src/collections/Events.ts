@@ -12,9 +12,14 @@ export const Events: CollectionConfig = {
     afterRead: [
       ({ doc }) => ({
         ...doc,
-        rsvpQuestions: getRsvpQuestionsOrDefault(doc.rsvpQuestions).map((question) => ({
+        rsvpQuestions: getRsvpQuestionsOrDefault(doc.rsvpQuestions).map((question, index) => ({
           ...question,
-          id: `${doc.id}-${question.fieldKey}`,
+          // Custom answers are keyed by id, so a stored id must survive reads.
+          id:
+            question.id ||
+            [doc.id, question.fieldKey, ...(question.fieldKey === 'custom' ? [index] : [])].join(
+              '-',
+            ),
         })),
       }),
     ],

@@ -5,7 +5,9 @@ import {
   getRsvpQuestionsOrDefault,
   validateRsvpQuestionConfiguration,
   validateRsvpAnswers,
+  type RsvpQuestion,
 } from '../../src/lib/eventRegistrationQuestions'
+import { Events } from '../../src/collections/Events'
 
 describe('validateRsvpAnswers', () => {
   it('uses the default questions for missing or empty event configuration', () => {
@@ -163,5 +165,66 @@ describe('validateRsvpAnswers', () => {
       error: 'RSVP question keys must be unique',
     })
     expect(validateRsvpAnswers([], [])).toEqual({ error: 'Invalid RSVP answers' })
+  })
+})
+
+describe('Events rsvpQuestions hooks', () => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const afterRead = Events.hooks!.afterRead![0] as (args: any) => any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const beforeChange = Events.hooks!.beforeChange![0] as (args: any) => any
+
+  const custom = (id: string | undefined, label: string): RsvpQuestion => ({
+    id,
+    fieldKey: 'custom',
+    label,
+    type: 'text',
+    step: 'attendee',
+    required: true,
+  })
+
+  it('keeps stored custom question ids through read, RSVP validation and re-save', async () => {
+    const stored = {
+      id: 7,
+      isUpcoming: false,
+      rsvpQuestions: [custom('q-shirt', 'Shirt'), custom('q-club', 'Club')],
+    }
+
+    const doc = await afterRead({ doc: stored })
+    expect(doc.rsvpQuestions.map((q: RsvpQuestion) => q.id)).toEqual(['q-shirt', 'q-club'])
+
+    const result = validateRsvpAnswers(doc.rsvpQuestions, { 'q-shirt': 'M', 'q-club': 'WDCC' })
+    expect(result).toMatchObject({
+      answers: [
+        { questionId: 'q-shirt', value: 'M' },
+        { questionId: 'q-club', value: 'WDCC' },
+      ],
+    })
+
+    const saved = await beforeChange({
+      data: structuredClone(doc),
+      operation: 'update',
+      originalDoc: doc,
+      req: {},
+    })
+    expect(saved.rsvpQuestions.map((q: RsvpQuestion) => q.id)).toEqual(['q-shirt', 'q-club'])
+  })
+
+  it('generates distinct ids only for custom questions missing one', async () => {
+    const doc = await afterRead({
+      doc: {
+        id: 7,
+        rsvpQuestions: [custom(undefined, 'A'), custom(undefined, 'B'), custom('kept', 'C')],
+      },
+    })
+
+    expect(doc.rsvpQuestions.map((q: RsvpQuestion) => q.id)).toEqual([
+      '7-custom-0',
+      '7-custom-1',
+      'kept',
+    ])
+    expect(
+      validateRsvpAnswers(doc.rsvpQuestions, { '7-custom-0': 'a', '7-custom-1': 'b', kept: 'c' }),
+    ).not.toHaveProperty('error')
   })
 })
