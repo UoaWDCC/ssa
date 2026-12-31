@@ -232,7 +232,7 @@ export interface Event {
   memberPrice?: number | null
   description?: string | null
   /**
-   * Add, edit, reorder, or disable questions shown on this event’s RSVP form. Existing registrations keep a snapshot of their submitted answers.
+   * Add, edit, reorder, or remove questions shown on this event’s RSVP form. Existing registrations keep a snapshot of their submitted answers.
    */
   rsvpQuestions?:
     | {
