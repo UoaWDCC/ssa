@@ -34,12 +34,14 @@ const signup = {
   secret: 'shared-test-secret',
   event: 1,
   userId: 3,
-  emergencyContactName: 'Contact',
-  emergencyContactPhone: '021234567',
-  emergencyContactRelationship: 'Parent',
-  gender: 'not-say',
-  dietaryRequirements: 'None',
-  universityYear: '3',
+  answers: {
+    emergencyContactName: 'Contact',
+    emergencyContactPhone: '021234567',
+    emergencyContactRelationship: 'Parent',
+    gender: 'not-say',
+    dietaryRequirements: 'None',
+    universityYear: '3',
+  },
 }
 function registrationRequest(body = signup) {
   return new Request('http://localhost/event-registration', {

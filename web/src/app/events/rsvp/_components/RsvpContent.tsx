@@ -100,11 +100,14 @@ export default function RsvpContent({
                 active, so registration will be declined.
               </p>
             )}
-            <RsvpForm
-              eventId={data?.event?.id}
-              member={member}
-              waitlistEnabled={data?.event?.waitlistEnabled === true}
-            />
+            {data?.event && (
+              <RsvpForm
+                eventId={data.event.id}
+                member={member}
+                questions={data.event.rsvpQuestions}
+                waitlistEnabled={data.event.waitlistEnabled === true}
+              />
+            )}
           </div>
         </div>
       </div>
