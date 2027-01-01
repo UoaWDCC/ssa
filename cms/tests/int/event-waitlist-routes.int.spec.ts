@@ -5,9 +5,13 @@ import { NextRequest } from 'next/server'
 const mock = vi.hoisted(() => ({
   getPayload: vi.fn(),
   findByID: vi.fn(),
+  find: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
   checkout: vi.fn(),
+  retrieve: vi.fn(),
+  expire: vi.fn(),
+  completePaid: vi.fn(),
   constructEvent: vi.fn(),
   invoicePayment: vi.fn(),
 }))
@@ -19,10 +23,15 @@ vi.mock('payload', async (original) => ({
 vi.mock('stripe', () => ({
   default: vi.fn(function () {
     return {
-      checkout: { sessions: { create: mock.checkout } },
+      checkout: {
+        sessions: { create: mock.checkout, retrieve: mock.retrieve, expire: mock.expire },
+      },
       webhooks: { constructEvent: mock.constructEvent },
     }
   }),
+}))
+vi.mock('@/app/stripe/_lib/completePaidEventRegistration', () => ({
+  completePaidEventRegistration: mock.completePaid,
 }))
 vi.mock('@/app/stripe/_lib/completeEventOfferInvoice', () => ({
   completeEventOfferInvoice: mock.invoicePayment,
@@ -66,6 +75,7 @@ beforeEach(() => {
   vi.stubEnv('STRIPE_WEBHOOK_SECRET', 'whsec_test_example')
   mock.getPayload.mockResolvedValue({
     findByID: mock.findByID,
+    find: mock.find,
     create: mock.create,
     update: mock.update,
   })
@@ -83,6 +93,7 @@ beforeEach(() => {
     ),
   )
   mock.create.mockResolvedValue({ id: 2, status: 'waitlisted', amount: 15, currency: 'nzd' })
+  mock.find.mockResolvedValue({ docs: [] })
 })
 
 describe('waitlist backend routes', () => {
@@ -204,5 +215,113 @@ describe('waitlist backend routes', () => {
         data: { status: 'cancelled' },
       }),
     )
+  })
+})
+
+describe('retrying after backing out of Stripe checkout', () => {
+  const oldCheckout = { id: 'cs_old', metadata: { checkoutType: 'event-registration' } }
+  const cancelOld = expect.objectContaining({
+    where: { and: [{ id: { equals: 5 } }, { status: { equals: 'pending' } }] },
+    context: { eventCheckoutExpired: true },
+    data: { status: 'cancelled' },
+  })
+
+  beforeEach(() => {
+    mock.find.mockResolvedValue({
+      docs: [{ id: 5, status: 'pending', stripeCheckoutSessionId: 'cs_old' }],
+    })
+    mock.create.mockResolvedValue({ id: 6, status: 'pending', amount: 15, currency: 'nzd' })
+    mock.checkout.mockResolvedValue({ id: 'cs_new', url: 'https://checkout.stripe.com/new' })
+    mock.update.mockResolvedValue({ id: 6, status: 'pending', stripeCheckoutSessionId: 'cs_new' })
+  })
+
+  it('completes a paid pending registration without charging again', async () => {
+    const paid = { ...oldCheckout, status: 'complete', payment_status: 'paid' }
+    mock.retrieve.mockResolvedValue(paid)
+    mock.completePaid.mockResolvedValue({ id: 5, status: 'paid' })
+
+    const response = await register(registrationRequest())
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      checkoutUrl: 'http://localhost:3000/events/rsvp/success?session_id=cs_old',
+      registration: { id: 5, status: 'paid' },
+    })
+    expect(mock.completePaid).toHaveBeenCalledWith(expect.objectContaining({ session: paid }))
+    expect(mock.expire).not.toHaveBeenCalled()
+    expect(mock.update).not.toHaveBeenCalled()
+    expect(mock.create).not.toHaveBeenCalled()
+    expect(mock.checkout).not.toHaveBeenCalled()
+  })
+
+  it('expires an open checkout, cancels its registration, then starts a new one', async () => {
+    mock.retrieve.mockResolvedValue({ ...oldCheckout, status: 'open', payment_status: 'unpaid' })
+    mock.expire.mockResolvedValue({ ...oldCheckout, status: 'expired', payment_status: 'unpaid' })
+
+    const response = await register(registrationRequest())
+
+    expect(response.status).toBe(201)
+    expect((await response.json()).checkoutUrl).toBe('https://checkout.stripe.com/new')
+    expect(mock.expire).toHaveBeenCalledWith('cs_old')
+    expect(mock.update).toHaveBeenNthCalledWith(1, cancelOld)
+    const [expireOrder] = mock.expire.mock.invocationCallOrder
+    const [cancelOrder] = mock.update.mock.invocationCallOrder
+    const [createOrder] = mock.create.mock.invocationCallOrder
+    expect(expireOrder).toBeLessThan(cancelOrder)
+    expect(cancelOrder).toBeLessThan(createOrder)
+    expect(mock.completePaid).not.toHaveBeenCalled()
+  })
+
+  it('cancels a registration whose checkout already expired, then starts a new one', async () => {
+    mock.retrieve.mockResolvedValue({ ...oldCheckout, status: 'expired', payment_status: 'unpaid' })
+
+    const response = await register(registrationRequest())
+
+    expect(response.status).toBe(201)
+    expect(mock.expire).not.toHaveBeenCalled()
+    expect(mock.update).toHaveBeenNthCalledWith(1, cancelOld)
+    expect(mock.create).toHaveBeenCalledOnce()
+    expect(mock.checkout).toHaveBeenCalledOnce()
+  })
+
+  it('completes instead of cancelling when payment lands while expiring the checkout', async () => {
+    const paid = { ...oldCheckout, status: 'complete', payment_status: 'paid' }
+    mock.retrieve
+      .mockResolvedValueOnce({ ...oldCheckout, status: 'open', payment_status: 'unpaid' })
+      .mockResolvedValueOnce(paid)
+    mock.expire.mockRejectedValue(new Error('Only open sessions can be expired'))
+    // The webhook may already have recorded the payment; completion returns it unchanged.
+    mock.completePaid.mockResolvedValue({ id: 5, status: 'paid' })
+
+    const response = await register(registrationRequest())
+
+    expect(response.status).toBe(200)
+    expect(mock.completePaid).toHaveBeenCalledWith(expect.objectContaining({ session: paid }))
+    expect(mock.update).not.toHaveBeenCalled()
+    expect(mock.create).not.toHaveBeenCalled()
+  })
+
+  it('keeps the registration while an async payment is still processing', async () => {
+    mock.retrieve.mockResolvedValue({
+      ...oldCheckout,
+      status: 'complete',
+      payment_status: 'unpaid',
+    })
+
+    const response = await register(registrationRequest())
+
+    expect(response.status).toBe(409)
+    expect(mock.update).not.toHaveBeenCalled()
+    expect(mock.create).not.toHaveBeenCalled()
+  })
+
+  it('does not create a registration when Stripe cannot be reached', async () => {
+    mock.retrieve.mockRejectedValue(new Error('Stripe unavailable'))
+
+    const response = await register(registrationRequest())
+
+    expect(response.status).toBe(502)
+    expect(mock.update).not.toHaveBeenCalled()
+    expect(mock.create).not.toHaveBeenCalled()
   })
 })
