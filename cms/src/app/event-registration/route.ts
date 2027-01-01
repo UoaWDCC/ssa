@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 
 import configPromise from '@payload-config'
-import { getPayload } from 'payload'
+import { APIError, getPayload, type Payload } from 'payload'
 import Stripe from 'stripe'
 
 import { completePaidEventRegistration } from '../stripe/_lib/completePaidEventRegistration'
@@ -61,6 +61,79 @@ function parseId(value: unknown) {
 
 function isSuccessfulPayment(session: Stripe.Checkout.Session) {
   return session.payment_status === 'paid' || session.payment_status === 'no_payment_required'
+}
+
+// A member who backed out of Stripe still holds a pending registration. Settle it
+// against Stripe before signing them up again: complete it if it was paid, otherwise
+// release it. Returns a response when no new registration should be created.
+async function settlePendingCheckout({
+  payload,
+  stripe,
+  eventId,
+  userId,
+  webUrl,
+}: {
+  payload: Payload
+  stripe: Stripe
+  eventId: number
+  userId: number
+  webUrl: string
+}): Promise<Response | null> {
+  const {
+    docs: [pending],
+  } = await payload.find({
+    collection: 'event-registrations',
+    where: {
+      and: [
+        { event: { equals: eventId } },
+        { user: { equals: userId } },
+        { status: { equals: 'pending' } },
+        { stripeCheckoutSessionId: { exists: true } },
+      ],
+    },
+    limit: 1,
+    depth: 0,
+    overrideAccess: true,
+  })
+  if (!pending?.stripeCheckoutSessionId) return null
+
+  let session = await stripe.checkout.sessions.retrieve(pending.stripeCheckoutSessionId)
+  if (session.status === 'open') {
+    try {
+      // Expire before cancelling so the old checkout can no longer take a payment.
+      session = await stripe.checkout.sessions.expire(session.id)
+    } catch {
+      // Expiry fails if the member paid in the meantime; re-check what happened.
+      session = await stripe.checkout.sessions.retrieve(session.id)
+    }
+  }
+
+  if (isSuccessfulPayment(session)) {
+    // The webhook may complete the same session concurrently; completion is idempotent.
+    const registration = await completePaidEventRegistration({ payload, session })
+    return Response.json({
+      checkoutUrl: `${webUrl}/events/rsvp/success?session_id=${session.id}`,
+      registration,
+    })
+  }
+
+  if (session.status !== 'expired') {
+    return Response.json(
+      { error: 'Your previous payment is still processing. Please try again shortly.' },
+      { status: 409 },
+    )
+  }
+
+  // Same guard as the expiry webhook: only a still-pending row is cancelled, and the
+  // hook re-reads it under the event lock so a payment recorded first is kept.
+  await payload.update({
+    collection: 'event-registrations',
+    where: { and: [{ id: { equals: pending.id } }, { status: { equals: 'pending' } }] },
+    overrideAccess: true,
+    context: { eventCheckoutExpired: true },
+    data: { status: 'cancelled' },
+  })
+  return null
 }
 
 export async function GET(request: Request) {
@@ -157,9 +230,6 @@ export async function POST(request: Request) {
 
   const stripeSecretKey = process.env.STRIPE_SECRET_KEY
   const webUrl = getWebUrl()
-  if (!stripeSecretKey) {
-    return Response.json({ error: 'Stripe not configured' }, { status: 500 })
-  }
   if (!webUrl) {
     return Response.json({ error: 'WEB_URL not configured' }, { status: 500 })
   }
@@ -261,11 +331,33 @@ export async function POST(request: Request) {
   }
   const isFree = amountInCents === 0
 
+  const stripe = stripeSecretKey
+    ? new Stripe(stripeSecretKey, { apiVersion: '2026-04-22.dahlia' })
+    : null
+
+  if (stripe) {
+    try {
+      const settled = await settlePendingCheckout({
+        payload,
+        stripe,
+        eventId,
+        userId: user.id,
+        webUrl,
+      })
+      if (settled) return settled
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Failed to check your previous checkout'
+      return Response.json({ error: message }, { status: 502 })
+    }
+  }
+
   let registration
   try {
     registration = await payload.create({
       collection: 'event-registrations',
       overrideAccess: true,
+      context: { eventSignup: true },
       data: {
         event: eventId,
         user: user.id,
@@ -286,18 +378,35 @@ export async function POST(request: Request) {
     })
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Failed to create event registration'
-    return Response.json({ error: message }, { status: 400 })
+    return Response.json(
+      { error: message },
+      { status: error instanceof APIError ? error.status : 400 },
+    )
+  }
+
+  if (registration.status === 'waitlisted') {
+    return Response.json(
+      { status: 'waitlisted', message: "You're on the waitlist", registration },
+      { status: 201 },
+    )
   }
 
   // Nothing to pay, so skip Stripe and send them straight to the success page.
-  if (isFree) {
+  if (registration.status === 'paid') {
     return Response.json(
       { checkoutUrl: `${webUrl}/events/rsvp/success?free=1`, registration },
       { status: 201 },
     )
   }
 
-  const stripe = new Stripe(stripeSecretKey, { apiVersion: '2026-04-22.dahlia' })
+  if (!stripe) {
+    await payload.delete({
+      collection: 'event-registrations',
+      id: registration.id,
+      overrideAccess: true,
+    })
+    return Response.json({ error: 'Stripe not configured' }, { status: 500 })
+  }
   const metadata = {
     checkoutType: 'event-registration',
     registrationId: String(registration.id),
@@ -318,7 +427,7 @@ export async function POST(request: Request) {
             quantity: 1,
             price_data: {
               currency: 'nzd',
-              unit_amount: amountInCents,
+              unit_amount: Math.round(registration.amount * 100),
               product_data: {
                 name: event.title,
                 description: 'Event registration',
@@ -328,6 +437,7 @@ export async function POST(request: Request) {
         ],
         metadata,
         payment_intent_data: { metadata },
+        expires_at: Math.floor(Date.now() / 1000) + 30 * 60,
         success_url: `${webUrl}/events/rsvp/success?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${webUrl}/events/rsvp?cancelled=true`,
       },

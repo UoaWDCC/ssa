@@ -169,8 +169,12 @@ describe('validateRsvpAnswers', () => {
 })
 
 describe('Events rsvpQuestions hooks', () => {
+  // Runs every afterRead hook in order, as Payload does, so hook position doesn't matter.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const afterRead = Events.hooks!.afterRead![0] as (args: any) => any
+  const afterRead = async ({ doc }: { doc: any }) => {
+    for (const hook of Events.hooks!.afterRead!) doc = await hook({ doc } as never)
+    return doc
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const beforeChange = Events.hooks!.beforeChange![0] as (args: any) => any
 

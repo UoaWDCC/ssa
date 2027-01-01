@@ -105,6 +105,7 @@ export default function RsvpContent({
                 eventId={data.event.id}
                 member={member}
                 questions={data.event.rsvpQuestions}
+                waitlistEnabled={data.event.waitlistEnabled === true}
               />
             )}
           </div>

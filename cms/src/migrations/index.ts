@@ -4,6 +4,7 @@ import * as migration_20260929_000001_sponsors_category from './20260929_000001_
 import * as migration_20261008_205511 from './20261008_205511'
 import * as migration_20261011_000001_members_only_events from './20261011_000001_members_only_events'
 import * as migration_20261014_230521 from './20261014_230521'
+import * as migration_20261015_000001_event_waitlist from './20261015_000001_event_waitlist'
 
 export const migrations = [
   {
@@ -35,5 +36,10 @@ export const migrations = [
     up: migration_20261014_230521.up,
     down: migration_20261014_230521.down,
     name: '20261014_230521',
+  },
+  {
+    up: migration_20261015_000001_event_waitlist.up,
+    down: migration_20261015_000001_event_waitlist.down,
+    name: '20261015_000001_event_waitlist',
   },
 ]
